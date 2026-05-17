@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Anime Hand Powers</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    body {
+      background: #0a0a12;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      font-family: sans-serif;
+      color: #fff;
+      overflow: hidden;
+    }
+
+    #app {
+      position: relative;
+      width: 800px;
+      max-width: 100vw;
+    }
+
+    /* The live webcam video — flipped so it acts like a mirror */
+    #video {
+      width: 100%;
+      border-radius: 12px;
+      transform: scaleX(-1);
+      display: block;
+    }
+
+    /* The effects canvas sits exactly on top of the video */
+    #canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      border-radius: 12px;
+      pointer-events: none;
+    }
+
+    /* Power selector buttons */
+    #powers {
+      display: flex;
+      gap: 8px;
+      justify-content: center;
+      flex-wrap: wrap;
+      margin-top: 14px;
+    }
+
+    .power-btn {
+      padding: 8px 18px;
+      border-radius: 20px;
+      border: 1.5px solid rgba(255,255,255,0.15);
+      background: rgba(255,255,255,0.07);
+      color: #fff;
+      font-size: 13px;
+      cursor: pointer;
+      transition: all 0.2s;
+    }
+    .power-btn:hover { background: rgba(255,255,255,0.14); transform: scale(1.05); }
+    .power-btn.active { border-color: currentColor; background: rgba(255,255,255,0.18); }
+
+    .power-btn[data-power="fireball"]  { color: #ff7733; }
+    .power-btn[data-power="lightning"] { color: #88ccff; }
+    .power-btn[data-power="magic"]     { color: #cc88ff; }
+    .power-btn[data-power="energy"]    { color: #44ffcc; }
+    .power-btn[data-power="sakura"]    { color: #ffaabb; }
+
+    /* Status overlay */
+    #status {
+      position: absolute;
+      top: 12px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: rgba(0,0,0,0.5);
+      padding: 6px 14px;
+      border-radius: 20px;
+      font-size: 13px;
+      color: rgba(255,255,255,0.7);
+      white-space: nowrap;
+      pointer-events: none;
+    }
+
+    /* Gesture indicator */
+    #gesture-display {
+      position: absolute;
+      bottom: 12px;
+      left: 50%;
+      transform: translateX(-50%);
+      font-size: 13px;
+      color: rgba(255,255,255,0.5);
+      pointer-events: none;
+      transition: opacity 0.3s;
+    }
+  </style>
+</head>
+<body>
+
+<div id="app">
+  <video id="video" autoplay playsinline muted></video>
+  <canvas id="canvas"></canvas>
+  <div id="status">Starting camera...</div>
+  <div id="gesture-display"></div>
+</div>
+
+<div id="powers">
+  <button class="power-btn active" data-power="fireball">🔥 Fireball</button>
+  <button class="power-btn" data-power="lightning">⚡ Lightning</button>
+  <button class="power-btn" data-power="magic">✦ Magic Circle</button>
+  <button class="power-btn" data-power="energy">◈ Energy Blast</button>
+  <button class="power-btn" data-power="sakura">❀ Sakura Storm</button>
+</div>
+
+<!-- MediaPipe Hands (loaded from CDN, no install needed) -->
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+<!-- Power button handler — plain script so it can write window.currentPower -->
+<script>
+  document.querySelectorAll('.power-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.power-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      window.currentPower = btn.dataset.power;
+    });
+  });
+</script>
+
+<!-- Our gesture + effects modules -->
+<script type="module">
+  import { detectGesture } from './gestures.js';
+  import { EffectsEngine }  from './effects.js';
+
+  // ─── Elements ────────────────────────────────────────────────────────────
+  const video   = document.getElementById('video');
+  const canvas  = document.getElementById('canvas');
+  const ctx     = canvas.getContext('2d');
+  const statusEl  = document.getElementById('status');
+  const gestureEl = document.getElementById('gesture-display');
+
+  // ─── State ───────────────────────────────────────────────────────────────
+  // currentPower lives on window so button clicks (plain <script> below) can reach it
+  window.currentPower = 'fireball';
+  let effects = null;
+  let lastGesture = null;
+  let lastLandmarks = null; // most recent hand landmarks, even between frames
+
+  // ─── Resize canvas to match video ────────────────────────────────────────
+  function syncCanvasSize() {
+    canvas.width  = video.videoWidth  || 800;
+    canvas.height = video.videoHeight || 600;
+  }
+  video.addEventListener('loadedmetadata', () => {
+    syncCanvasSize();
+    effects = new EffectsEngine(canvas, ctx);
+    // Start the unified render loop only after effects engine exists
+    renderLoop();
+  });
+
+  // ─── MediaPipe Hands setup ───────────────────────────────────────────────
+  const hands = new Hands({
+    locateFile: file =>
+      `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+  });
+
+  hands.setOptions({
+    maxNumHands: 1,        // track one hand to keep it snappy
+    modelComplexity: 1,    // 0 = fast, 1 = accurate
+    minDetectionConfidence: 0.7,
+    minTrackingConfidence:  0.6,
+  });
+
+  // This callback fires every frame with the hand landmark results
+  hands.onResults(onResults);
+
+  // ─── Camera (MediaPipe helper) ────────────────────────────────────────────
+  const camera = new Camera(video, {
+    onFrame: async () => {
+      await hands.send({ image: video });
+    },
+    width: 800,
+    height: 600,
+  });
+
+  camera.start()
+    .then(() => { statusEl.textContent = '✋ Show your hand'; })
+    .catch(() => { statusEl.textContent = '⚠ Camera permission denied'; });
+
+  // ─── MediaPipe callback — just store latest landmarks ────────────────────
+  // Rendering happens in renderLoop() so power switches are instant.
+  function onResults(results) {
+    if (!results.multiHandLandmarks || results.multiHandLandmarks.length === 0) {
+      lastLandmarks = null;
+    } else {
+      lastLandmarks = results.multiHandLandmarks[0];
+    }
+  }
+
+  // ─── Unified render loop (60fps, drives everything) ──────────────────────
+  function renderLoop() {
+    requestAnimationFrame(renderLoop);
+    if (!effects) return;
+
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    let tip = null;
+    let gesture = null;
+
+    if (lastLandmarks) {
+      const pts = lastLandmarks.map(lm => ({
+        x: (1 - lm.x) * canvas.width,
+        y: lm.y * canvas.height,
+        z: lm.z,
+      }));
+
+      gesture = detectGesture(pts, canvas.width, canvas.height);
+
+      if (gesture !== lastGesture) {
+        lastGesture = gesture;
+        gestureEl.textContent = gesture ? `Gesture: ${gesture}` : '';
+      }
+
+      tip = pts[8];
+      statusEl.textContent = '🔥 Casting!';
+      drawHandSkeleton(pts);
+    } else {
+      statusEl.textContent = '✋ Show your hand';
+      gestureEl.textContent = '';
+    }
+
+    // Always reads window.currentPower — updates instantly on button click
+    effects.update(tip, gesture, window.currentPower);
+  }
+
+  // ─── Optional: draw hand skeleton ────────────────────────────────────────
+  const CONNECTIONS = [
+    [0,1],[1,2],[2,3],[3,4],       // thumb
+    [0,5],[5,6],[6,7],[7,8],       // index
+    [5,9],[9,10],[10,11],[11,12],  // middle
+    [9,13],[13,14],[14,15],[15,16],// ring
+    [13,17],[17,18],[18,19],[19,20],// pinky
+    [0,17],                         // palm edge
+  ];
+
+  function drawHandSkeleton(pts) {
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255,255,255,0.18)';
+    ctx.lineWidth = 1;
+    CONNECTIONS.forEach(([a, b]) => {
+      ctx.beginPath();
+      ctx.moveTo(pts[a].x, pts[a].y);
+      ctx.lineTo(pts[b].x, pts[b].y);
+      ctx.stroke();
+    });
+    // Highlight fingertips
+    [4, 8, 12, 16, 20].forEach(i => {
+      ctx.beginPath();
+      ctx.arc(pts[i].x, pts[i].y, 4, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(255,255,255,0.5)';
+      ctx.fill();
+    });
+    ctx.restore();
+  }
+</script>
+</body>
+</html>
